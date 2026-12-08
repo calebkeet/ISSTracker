@@ -10,7 +10,7 @@ plt.ion()
 fig = plt.figure(figsize=(8, 8))
 ax = fig.add_subplot(projection='3d')
 
-from piproject_fns import *
+from isspy import *
 
 def setsymbounds():
     a = 2.5
