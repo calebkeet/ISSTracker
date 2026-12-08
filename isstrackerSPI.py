@@ -215,20 +215,25 @@ class TleStore:
         return ((jd + fr) - (self.sat.jdsatepoch + self.sat.jdsatepochF)) * 24.0
 
     def _loop(self):
+        last_ok = 0.0     # time of the last successful download in THIS run (0 = none yet)
         while True:
             try:
-                stale = (not os.path.exists(self.path)
-                         or time.time() - os.path.getmtime(self.path) > TLE_MAX_AGE_S)
-                if stale:
+                age = self.age_hours(time.time())
+                # Judge freshness by the TLE's epoch (file mtime lies after a git clone / copy).
+                # Never re-download more often than every 2 h (CelesTrak asks for restraint).
+                stale = self.sat is None or (age is not None and age > TLE_MAX_AGE_S / 3600.0)
+                if stale and time.time() - last_ok > 2 * 3600:
                     r = requests.get(TLE_URL, timeout=15, headers={"User-Agent": USER_AGENT})
                     r.raise_for_status()
                     self._install(r.text)
                     with open(self.path, "w") as f:
                         f.write(r.text)
+                    last_ok = time.time()
                 time.sleep(600)
             except Exception as ex:
                 self.status = "TLE download failed: %s" % type(ex).__name__
-                time.sleep(900)
+                print(self.status, "-", ex, file=sys.stderr)
+                time.sleep(300)
 
 
 # ───────────────────────────── offline reverse geocoding ─────────────────────
@@ -251,18 +256,28 @@ class RegionFinder:
             feats = [ft for ft in json.load(f)["features"] if ft.get("geometry")]
         return [shape(ft["geometry"]) for ft in feats], [self._name(ft["properties"]) for ft in feats]
 
+    @staticmethod
+    def _bounds(geoms):
+        return np.array([g.bounds for g in geoms], dtype=np.float64)   # minx, miny, maxx, maxy
+
     def _load(self):
         try:
-            from shapely.strtree import STRtree
             s = self._scale
             self.cg, self.cn = self._read("ne_%s_admin_0_countries.geojson" % s)
             self.mg, self.mn = self._read("ne_%s_geography_marine_polys.geojson" % s)
-            self.ctree, self.mtree = STRtree(self.cg), STRtree(self.mg)
+            self.cb, self.mb = self._bounds(self.cg), self._bounds(self.mg)
             self.marea = [g.area for g in self.mg]
             self.ready = True
         except Exception as ex:
             self.error = "%s: %s" % (type(ex).__name__, ex)
             print("RegionFinder disabled:", self.error, file=sys.stderr)
+
+    @staticmethod
+    def _hits(geoms, bounds, pt, lon, lat):
+        """Bounding-box prefilter in numpy, then exact test. Works on Shapely 1.x and 2.x."""
+        cand = np.nonzero((bounds[:, 0] <= lon) & (lon <= bounds[:, 2]) &
+                          (bounds[:, 1] <= lat) & (lat <= bounds[:, 3]))[0]
+        return [int(i) for i in cand if geoms[int(i)].intersects(pt)]
 
     def lookup(self, lat, lon):
         if self.error:
@@ -271,12 +286,12 @@ class RegionFinder:
             return "loading map..."
         from shapely.geometry import Point
         pt = Point(lon, lat)
-        hits = self.ctree.query(pt, predicate="intersects")
-        if len(hits):
-            return self.cn[int(hits[0])]
-        hits = self.mtree.query(pt, predicate="intersects")
-        if len(hits):
-            return self.mn[int(min(hits, key=lambda i: self.marea[int(i)]))]
+        hits = self._hits(self.cg, self.cb, pt, lon, lat)
+        if hits:
+            return self.cn[hits[0]]
+        hits = self._hits(self.mg, self.mb, pt, lon, lat)
+        if hits:
+            return self.mn[min(hits, key=lambda i: self.marea[i])]
         return "open water"
 
 
@@ -429,7 +444,7 @@ def load_font(size, bold=False, mono=False):
         return ImageFont.load_default()
 
 
-# renderer
+# ───────────────────────────── renderer ──────────────────────────────────────
 class Renderer:
     def __init__(self, W, H, tex_path, show_fps=False):
         self.W, self.H, self.show_fps = W, H, show_fps
@@ -449,7 +464,7 @@ class Renderer:
         self._dot = self._disk_offsets(3)
         self._ring = self._disk_offsets(4.5)
 
-    # initial compute
+    # ---- one-time precomputation -------------------------------------------
     def _build_lut(self):
         W, H, R, CX, CY = self.W, self.H, self.R, self.CX, self.CY
         ys, xs = np.mgrid[CY - R:CY + R + 1, CX - R:CX + R + 1]
@@ -622,11 +637,14 @@ class Renderer:
         right = []
         age = A.tle.age_hours(simt)
         if age is not None:
-            right.append("TLE %.1f h" % age)
+            right.append("TLE %.1f h%s" % (age, "  STALE" if age > 12 else ""))
+        if A.tle.status not in ("ok", "no orbit data yet"):
+            right.append("download failed")
         if self.show_fps:
             right.append("%.0f fps" % self.fps)
         if right:
-            self._text(fr, W - m, H - m - 3, right, self.f_small, DIM, align="right", valign="bottom")
+            stale_col = AMBER if (age is not None and age > 12) else DIM
+            self._text(fr, W - m, H - m - 3, right, self.f_small, stale_col, align="right", valign="bottom")
         if A.mode in ("hold", "return") and abs(A.rate) > 1:
             lab = ("x%d" if A.rate > 0 else "<< x%d") % round(abs(A.rate))
             self._text(fr, W - m, int(H * 0.5), [lab], self.f_med, AMBER, align="right")
@@ -640,7 +658,7 @@ class Renderer:
             fr[H - bh:H, x0:x0 + int((x1 - x0) * frac)] = pack1(*AMBER)
 
 
-# framebuffer output
+# ───────────────────────────── framebuffer output ────────────────────────────
 class FbOut:
     def __init__(self, path, want_w, want_h, rotate="auto"):
         self.path = path
